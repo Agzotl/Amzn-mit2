@@ -1,0 +1,139 @@
+# MIT2 ZONE-RAW review (v11.60 and v11.73)
+
+**For:** Ruben Verdin
+**Reviewed by:** Claude Code (anything that writes or acts on people) and Kiro (structure, speed, what breaks first, merging with Luis's version)
+**Date:** Dec 15, 2026
+**Files:** v11.60 (8,691 lines, 833 KB) and v11.73 (9,355 lines, 900 KB)
+
+Nobody edited your file, and nothing was run against Zone-RA, FCLM, Scheduling, FANS or the kiosk. Both reviewers read the code. Claude ran one small local test that reproduced the late FANS problem, and the syntax check passes. Line numbers in sections 1 to 6 are from v11.60. The v11.73 section gives v11.73 line numbers.
+
+This is a big, careful piece of work. Moves go out one at a time, cards that haven't changed are skipped, and the coding list waits for a review before anything is sent. Most failures degrade without crashing. The problems below are mostly about what happens when something goes wrong in the middle of a run, and about the parts that change real records in FCLM, the kiosk and FANS.
+
+## Coding moves to the Universal Auto-Coder
+
+Your coding is a copy of the Universal Auto-Coder's (UAC). The FCLM edit and the kiosk steps are the same code, so the same three High bugs (H1, H3, H4) sit in both scripts. Fixing them twice and running two coders on the same roster is how people get double-coded. From here on:
+
+- **UAC does all FCLM soft-coding and kiosk CALM coding** for RPND, Sort, IB Dock and Fluid Load. Steven is fixing UAC now (v14.28).
+- **ZONE-RAW stays on staffing:** Rotate, EOL and indirect plans, the start-of-shift Kiosk scan, headcount, TOT and TLI, Find people, FANS, early-out snip and the rotation tracker. It can keep showing the code each AA needs on their card, read-only.
+- Pieces of yours going into UAC: the off-clock and already-coded skips, the shift window on FCLM reads, your kiosk error messages, the wider water spider name match, and picking the code by training on shared spots.
+- Pieces of UAC worth taking for your staffing moves: read the roster fresh, never overwrite, and put people back when a move fails. That fixes your H5 and M8.
+
+Facts from FCLM that change the coding rules:
+
+- **ISTOP ends an indirect session, MSTOP ends a master indirect session.** Master outranks indirect, so MSTOP has to go first. Your script sends ISTOP first (line 3905 in v11.73). MSTOP also fails while the AA is still logged into a device.
+- **IB water spiders are Receive Dock Crew** (process Receive Dock 1003010, function 4300006784). The IB Dock kiosk code RSVCRW is a **master** indirect session, so moving one of them to another job needs an MSTOP first.
+- **Water Spider ID 4300006861** is a real job under both RC Sort Support (RCWS) and Transfer Out Support (TransOut WaterSpider TOWTSP and EOL Water Spider EOLWS, both master indirect). So your v11.73 Transfer Out pairing for EOL water spiders (N2) is valid in FCLM. What's still open in N2 is that the skip for WS-trained AAs was removed.
+- **MHE Support 1540335669387** is valid under both Receive-Support and Transfer Out Support, so M4 is not a bug.
+
+The coding findings below (H1–H4, M1–M7, N1, N2) are still listed so you can see what was wrong, but you don't need to fix them in ZONE-RAW if coding comes out.
+
+## What changed in v11.73
+
+Most of the 760 new lines are read-only reports: TLI, EOL totes and the Off task tabs. The coding, kiosk, staffing-move and FANS code is almost the same as v11.60.
+
+| | Claude (writes and safety) | Kiro (structure and speed) |
+|---|---|---|
+| Fixed | 0 of 26 | 0 of 26 |
+| Partly fixed | 1 (H4, kiosk error messages) | 4 (F11, F17, F24, F26) |
+| Still open | 21, all 6 old Highs included | 22 |
+| Changed | 4 (M6, M11, L2, L7). M11 got worse: a scan that comes in while the last one is being placed is dropped | 0 |
+| New | 12 (3 High, 4 Medium, 5 Low) | 6 (N01 to N06) |
+
+**New, worth fixing first**
+
+1. **TLI "ADAPT territory" label (lines 7823 to 7825).** It works this out only from inferred stretches, which also come from jams, line down and moves that failed to code. The break rule drops any stretch within 10 minutes of a break, and in a local test a 50-minute stretch was left out completely. It can point at the wrong people and miss the right ones. Please drop the ADAPT wording, or label it "check in FCLM" until it's proven. Nobody should start an ADAPT conversation from this label.
+2. **TLI chip turns red too early and hides errors.** It goes red after 15 minutes on a process. If FCLM returns an error inside a normal reply, it reads as "nobody over" with no message. When a read fails, old chips stay up with no age limit.
+3. **"Check stretches" skips the cache.** Each click reads one ~2 MB timecard, keeps it only in memory, and skips the paced queue. A re-check or a reload reads it again.
+4. **EOL totes isn't shared between tabs.** It pulls 2 Function Rollup pages every 10 minutes per sort tab, about 126 pages a shift per tab (estimate).
+5. **RPN TLI sends 8 requests every 5 minutes,** about 1,000 a shift per laptop. The tab claim lasts 8 seconds, so a second RPN tab can start a duplicate pull.
+6. **Two new FCLM scrapers and one new REST path** (the MPI endpoint, the timecard text parser and the "Case > UNIT" column). None says "page changed" when the page moves. They'd fail as silently as the older ones.
+
+Coding items from v11.73 (ISTOP before MSTOP at line 3905, H2 still forcing a re-code after a failed stop, H1 still trusting any 200 reply) are covered by the UAC section above and don't need fixing in ZONE-RAW.
+
+## 1. Fix before any PA uses coding or the kiosk
+
+| # | What can go wrong on the floor | Lines | Fix |
+|---|---|---|---|
+| 1 | FCLM shows "Coded" when nothing changed. Any 200–399 reply counts as success, including FCLM's sign-in page after the session runs out. | 3840–3842 | After the POST, read the person's time details again and mark done only if the latest segment shows the new function. |
+| 2 | "ISTOP + MSTOP, then code" can move hours of past work to the new job. It still soft-codes when the kiosk step failed, skips the "already coded" check, and re-codes the old segment from its start if the new punch isn't in FCLM yet. | 3881–3919 | Stop if ISTOP or MSTOP didn't finish. Only code people whose latest segment started after the kiosk run. |
+| 3 | An interrupted kiosk run types itself later. If the Zone-RA tab closes mid-run, the code and badges stay saved with no time on them. The next FC Menu page opened on that PC types them on its own. Both reviewers found this one. | 3854–3864, 4067–4102 | Save a time with the job and ignore it after about 90 seconds. Only act in the tab the script opened. Narrow `@match` to `/MIT2/laborTrackingKiosk*`. |
+| 4 | The kiosk "done" isn't real. It means a Done button appeared, and it's reported before the click. Badge errors are never read, and all badges go in one field with spaces. | 4084–4098 | Check the page for error text before reporting done. Test several badges in one field on the floor, and send one badge per submit if it doesn't work. |
+| 5 | Two quick badge scans at the sort Kiosk can get the same station. Free stations come from what's drawn on screen, and placements overwrite, so the first AA goes back to Available while their screen still says "Station X". | 7204–7205, 7244, 5478 | Count stations handed out in the last 2 minutes as taken, and place without overwrite. Run one scanning PC per roster. |
+| 6 | A missed scheduled FANS message goes out up to 12 hours late, to whoever is on the roster at send time. A 2:00 AM night message can reach the day crew. Claude's test sent one 11.5 hours late. | 1686, 1757 | Lower the late window to about 15 minutes and never send after the shift has changed. Show the message as "missed" so the PA can resend it by hand. |
+
+**Until 1–4 are fixed,** only use "Just code" in Sort or RPN right after a break, spot-check a few AAs in FCLM by hand, and don't use kiosk coding (ISTOP/MSTOP or CALM). Kiosk coding is what IB Dock and Fluid Load use for "Code all".
+
+Also fix these before the coding goes wide:
+
+- **Coding after midnight (M2, 3833–3835).** The FCLM edit window is midnight to midnight, so a Q3 segment that started at 11:45 PM falls outside it. Use the shift window instead.
+- **Old after-break runs (M5, 3963–3973).** A saved "code after the break" run only checks the shift. Reopen the tab hours later and it runs right away with the old list. Drop it after 10 minutes.
+- **Mid-quarter coding (M1, 3833–3839).** Coding re-codes the whole current segment from when it started. At 10:30 that turns 9:00–10:30 into the new job. Show "re-codes from 9:00" in the review list and ask first when the segment is older than 15 minutes.
+- **Rotate stations reports (M8, 5513–5522).** If one move fails, the person can end up in Available while the result says they stayed put. Indirect rotation already has the guard (line 6623), so copy it over.
+- **Repeated moves (M9, 5474, 2800–2810).** A move is sent again when the first reply wasn't readable, even if Zone-RA already made it. With overwrite on, that can push off someone another PA just placed. Check the board before the second try.
+- **MHE Support ID (M4, 3760, 3765).** The same function ID is used under two processes. Check both against FCLM's own edit pop-up before anyone codes MHE Support.
+
+## 2. Make failures visible
+
+Right now most problems show up as zeros, with no warning.
+
+- **EOL 5-hour and back-to-back checks (M10).** If FCLM can't be read, everyone shows 0 minutes, and the drag warning and Rotate both treat them as fresh. Mark them "unknown", keep them off EOL automatically, and show "EOL times not loaded".
+- **No self-check (F04, F17).** If Zone-RA or FCLM renames one class or table, the tracker, headcount and Code all read zero. Every FCLM read that fails is reported as "got a sign-in page", even when the page simply changed. Put every selector in one place, check them at start and every 5 minutes, and show one amber line when something's off. FCLM pages are the most likely thing to break first.
+- **Tab sleep (F03).** Minute counting, scheduled FANS and "code after break" stop when Edge Sleeping Tabs or laptop sleep kicks in, and gaps over 5 minutes are dropped. Show "tracking paused 10:10–10:40 PM" in the sheets, and add a Settings tip to exclude zone-ra.amazon.dev from tab sleeping.
+- **Per-laptop history (F02).** Spot history, indirect history, Undo and scheduled FANS live only in the browser that had Zone-RA open. A second PA on another laptop gets a different Rotate plan. Until that's shared, show "history since 9:30 PM on this laptop" on the Rotate sheets.
+- **Full storage (F21).** Every save sits in an empty catch, so if storage fills up, tracking just stops. Toast once and log what's big.
+
+## 3. Speed on a PA laptop
+
+- **FCLM time pages are the heaviest load (F06).** Each tracked AA's page is about 2 MB, and every answer redraws the whole board. Kiro estimates several hundred MB per laptop per shift, possibly up to 1 GB, and each laptop repeats the same reads. Redraw once when the queue is empty, and test whether the Function Rollup report (one request for many AAs) can replace most per-AA reads.
+- **Redraw bursts (F11, F12).** Every Zone-RA change runs a full board pass, so one move or a batch of FCLM answers causes many passes in a row. Add a 150 ms debounce, and skip the 60-second pass while the tab is hidden.
+- **Backdrops (F13).** Light is the default, so this only costs the PAs who pick a scene. Galaxy, Synthwave and the others keep the GPU busy whenever the tab is visible. Default "Moving backgrounds" to off and pause after a minute idle.
+
+One fact to correct: the Time on Task report is read every 10 minutes (line 4162), not every 5 as the comment at 4160 says.
+
+## 4. Before merging with Luis's version
+
+Kiro didn't have Luis's script, so this covers your file only.
+
+1. **Single-instance guard first (F14).** Installing your script and Luis's at the same time doubles every timer, observer and button. Add a two-line guard at the top.
+2. **Move MIT2 values into one config (F07, F08).** Shift and break times, the 6:00–5:30 day window, FCLM process and function IDs, and the `/MIT2/` kiosk URL are all written into the code, and it assumes the laptop clock is on site time.
+3. **Scope shared keys by roster (F09).** Sort and RPN in the same browser share line order, accommodated stations and one Undo record.
+4. **Fix the duplicate `isoLocal` (F01, lines 38 and 3136).** The second one wins everywhere, so Scheduling gets a time zone suffix it was never meant to have.
+5. **Split into files and build into one script (F23).** Kiro's suggested layout is a `core`, `features` and `look` folder, with each feature registering which areas it runs on. Section 7.2 of Kiro's full review has the folder list and merge order.
+
+Kiro's full review also has a module map (43 modules with line ranges, and which work for sort, RPN, IB dock and fluid load) and a storage map of every saved key.
+
+## 5. Tidy-up (low priority)
+
+- FANS "send now" crashes and stays on "Sending…" if the roster can't load (L1, line 1978). Add a null check.
+- `GM_deleteValue` is granted but never used (L8).
+- Dead code: the "Rotate stations" button branch at line 8269 can never run, and the End-of-line button is `if (false)` (F10).
+- Four intervals are never cleared (F19), and trainings, names and home departments never drop old people (F20).
+- The kiosk scan box also accepts logins and employee IDs, so typing a login staffs that person (L2). Accept badge numbers only on the kiosk.
+- Scans that arrive while the last one is still being placed are dropped silently (M11). Queue them or show "scan again".
+
+## 6. Test on the floor first (a PA watching, a few AAs)
+
+- **Kiosk, one badge.** Run one CALM code for one AA, confirm it in FCLM and note how long it took to show up. That delay decides fix 2.
+- **Kiosk, several badges in one field.** Does it take all of them, only the first, or show an error with a Done button anyway?
+- **Badge numbers.** Does the badge number on the Zone-RA card match what the scanner sends? Try 5 AAs, including a new hire and a temp badge. You already flagged this one.
+- **Zone-RA closed mid-run.** Close Zone-RA during a kiosk run, then open the kiosk by hand. Before fix 3, it types the old job.
+- **Soft code on an open segment.** After coding, does the AA stay clocked in on the new function, or does their job end at that minute?
+- **Coding after midnight,** and one MHE Support code under each process.
+- **Overwrite.** What does Zone-RA do with the person already on a station when someone else is placed there with overwrite?
+- **Start-of-shift Kiosk.** Scan 3 badges about a second apart. Do they get 3 different stations, and are all 3 still there a minute later? Compare Zone-RA's Available list with Scheduling at that time.
+- **Two PCs.** One PC codes while another opens coding. Make sure PAs know only one PC does the coding.
+- **Scheduled FANS.** Schedule a test message to yourself 5 minutes ahead, close Zone-RA, and reopen it 20 minutes later. Before fix 6, it still sends.
+- **FCLM signed out.** Open Zone-RA with FCLM signed out and look at the EOL times. They'll all read 0 until M10 is fixed.
+
+## 7. TLI link in Zonera
+
+The TLI button Steven asked about can open the MIT2 Staffing Idle Dashboard:
+
+`https://canopy.fgbs.amazon.dev/apps/mit2-staffing-idle-dashboard/`
+
+Add a button in Zone-RA's tool grid next to "Find people" (`ensureToolButtons`, lines 8255–8274). That's about ten lines. It only opens a page, so it needs no new Tampermonkey permission or `@connect` entry, and `GM_openInTab` is already granted if you want it to open in the background. Keep the address in one constant so it's easy to change. Your dropdown mockup can reuse the right-click menu code (8517–8578).
+
+## Full reviews
+
+- `REVIEW_claude.md`: every write-safety finding (H1–H6, M1–M12, L1–L8) with the fixes and the floor test list
+- `REVIEW_kiro.md`: the module map, findings F01–F26, the performance section, the storage map and the merge plan (its section 7.4 covers the same button, without the address)
